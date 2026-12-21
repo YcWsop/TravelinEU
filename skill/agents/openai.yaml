@@ -1,0 +1,4 @@
+interface:
+  display_name: "旅行攻略与交通比价"
+  short_description: "比较跨城交通、接驳、过夜和睡眠，规划低预算独行与当地生活"
+  default_prompt: "用 $travel-local-systems 从我现在的位置出发，比较门到门总价、班次和睡眠，再安排当地行程。"
