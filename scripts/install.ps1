@@ -32,6 +32,11 @@ if ($LASTEXITCODE) { throw 'pip install failed' }
 & $python -X utf8 -c "import sys; sys.path.insert(0, r'$repo\server'); import server; print('server imports ok')"
 if ($LASTEXITCODE) { throw 'server does not import' }
 
+# Optional: compile the tour search if Visual Studio's C++ tools are installed. Without them
+# plan_tour uses the same search in Python, which is fine for small tours only.
+& $python -X utf8 (Join-Path $repo 'server\tour.py')
+if ($LASTEXITCODE) { Write-Warning 'C++ tour search not built; plan_tour falls back to Python' }
+
 # 2. Personal profile: never committed; start from the template on first install
 $profileFile = Join-Path $skill 'profile.md'
 if (-not (Test-Path $profileFile)) {

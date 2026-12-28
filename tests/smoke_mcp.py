@@ -21,10 +21,17 @@ CASES = {
     "nearby_airports": {"place": "51.8432,5.8530", "radius_km": 110, "limit": 8},
     "night_trains": {"origin": "Eindhoven", "destination": "Milano", "date": "2027-01-14"},
     "scan_flights": {"origins": ["EIN", "DUS"], "destinations": ["MIL"], "start": "2027-01-16"},
+    "scan_flights return": {"origins": ["AMS"], "destinations": ["CAN"], "start": "2027-01-12",
+                            "nights": [13, 15], "checked_bags": 1},
     "scan_stays": {"stays": [["2027-01-15", "2027-01-16"]], "place": "51.2197,6.7943", "limit": 3},
     "local_places": {"place": "45.4642,9.1900", "categories": ["restaurant", "market", "bookshop"],
                      "radius_m": 1500, "min_m": 600, "at": "2027-01-17T13:00", "open_only": True,
                      "limit": 5},
+    "plan_tour": {"start": "home", "first_day": "2027-01-15", "last_day": "2027-01-24", "days": [5, 6],
+                  "places": {n: {"bed": 45, "nights": [1, 2]} for n in ("Köln", "Bonn", "Koblenz", "Trier", "Luxembourg")},
+                  "visit": {"Rheinland": ["Köln", "Bonn"], "Mosel": ["Trier", "Koblenz"], "Luxembourg": ["Luxembourg"]},
+                  "moves": [{"from": "home", "to": n, "hours": 3, "estimate": 25, "both_ways": True} for n in ("Köln", "Luxembourg")],
+                  "fill_per_hour": 9, "day_trip_hours": 1.5},
     "combine_options": {
         "start": "home", "ends": ["Milano"], "earliest": "2027-01-14T12:00:00+01:00",
         "latest": "2027-01-15T23:00:00+01:00",
@@ -47,7 +54,7 @@ async def main(selected):
             tools = await session.list_tools()
             print("tools:", [t.name for t in tools.tools])
             for name in selected or CASES:
-                result = await session.call_tool(name, CASES[name], read_timeout_seconds=240)
+                result = await session.call_tool(name.split()[0], CASES[name], read_timeout_seconds=240)
                 text = "".join(getattr(c, "text", "") for c in result.content)
                 flag = "ERROR" if result.is_error else "ok"
                 print(f"\n=== {name}: {flag} ({len(text)} chars)")

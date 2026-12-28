@@ -1,15 +1,20 @@
 """Read-only Kiwi flight search over Streamable HTTP MCP. No account required."""
 
 import json
+import threading
 from http.client import HTTPException
 from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import polite
+
 
 _ENDPOINT = "https://mcp.kiwi.com"
 _VERSIONS = ("2025-03-26", "2025-06-18", "2025-11-25")
 _TIMEOUT = 30
+# Eight requests at once got this address refused for a while in December 2026.
+_GATE = polite.Gate("kiwi", spacing=0.3, parallel=3, cooldown=600)
 
 
 def _messages(response):
@@ -43,7 +48,7 @@ def _post(headers, method, params, request_id=None):
     try:
         body = json.dumps(packet, allow_nan=False).encode("utf-8")
         request = Request(_ENDPOINT, data=body, headers=headers)
-        with urlopen(request, timeout=_TIMEOUT) as response:
+        with _GATE, urlopen(request, timeout=_TIMEOUT) as response:
             if request_id is None:
                 return
             session = response.headers.get("Mcp-Session-Id")
@@ -59,6 +64,8 @@ def _post(headers, method, params, request_id=None):
                     raise RuntimeError(f"Kiwi {method}: malformed MCP result")
                 return result
     except HTTPError as exc:
+        if exc.code in (403, 429):
+            _GATE.refused()
         raise RuntimeError(f"Kiwi {method}: HTTP {exc.code} {exc.reason}") from exc
     except (OSError, HTTPException, ValueError, TypeError) as exc:
         raise RuntimeError(f"Kiwi {method}: {exc}") from exc
@@ -91,8 +98,8 @@ def _itineraries(result):
     return offers
 
 
-def search_flights(arguments: dict) -> list[dict]:
-    """Return original search-flight itineraries. Only a successful empty search yields []."""
+def open_session() -> dict:
+    """Headers of an initialized session."""
     headers = {
         "Accept": "application/json, text/event-stream",
         "Content-Type": "application/json",
@@ -107,6 +114,31 @@ def search_flights(arguments: dict) -> list[dict]:
         raise RuntimeError(f"Unsupported Kiwi MCP protocol: {init.get('protocolVersion')}")
     headers["MCP-Protocol-Version"] = init["protocolVersion"]
     _post(headers, "notifications/initialized", {})
+    return headers
+
+
+class Session:
+    """One lazily opened session for a whole scan; a failed opening is not repeated."""
+
+    def __init__(self):
+        self._lock, self._headers, self._error = threading.Lock(), None, None
+
+    def headers(self):
+        with self._lock:
+            if self._error:
+                raise self._error
+            if self._headers is None:
+                try:
+                    self._headers = open_session()
+                except RuntimeError as exc:
+                    self._error = exc
+                    raise
+            return self._headers
+
+
+def search_flights(arguments: dict, session: Session | None = None) -> list[dict]:
+    """Return original search-flight itineraries. Only a successful empty search yields []."""
+    headers = dict(session.headers() if session else open_session())
     response = _post(headers, "tools/call", {
         "name": "search-flight", "arguments": arguments,
     }, request_id=2)

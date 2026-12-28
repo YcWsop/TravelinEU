@@ -9,23 +9,27 @@ import json
 import math
 import os
 import re
-from datetime import datetime, timezone
-from pathlib import Path
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from zoneinfo import ZoneInfo
+
+import polite
 
 API = "https://api.transitous.org/api"
 VERSION = "0.2"
-# Repo-local cache: Claude and Codex are packaged apps with private AppData views, so a
-# folder beside the code is the one place both of them see.
-CACHE = Path(os.environ.get("TRAVEL_MCP_CACHE") or Path(__file__).resolve().parents[1] / "cache")
+CACHE = polite.CACHE
+GATE = polite.Gate("transitous", spacing=0.4, parallel=3, cooldown=60)
 DAILY_LIMIT = int(os.environ.get("TRAVEL_MCP_TRANSITOUS_DAILY_LIMIT", "300"))
 DEFAULT_TZ = os.environ.get("TRAVEL_MCP_TZ", "Europe/Amsterdam")
 ATTRIBUTION = ("Timetables via Transitous https://transitous.org/sources/ "
                "(routing MOTIS; map data © OpenStreetMap contributors). No fares.")
 LONG_DISTANCE = {"HIGHSPEED_RAIL", "LONG_DISTANCE", "NIGHT_RAIL", "COACH", "AIRPLANE", "FERRY"}
+FEEDERS = ["BUS", "TRAM", "SUBWAY", "SUBURBAN"]
+AREAS = {"country", "state", "region", "province", "county", "district"}     # Luxembourg is also a town
 _ID = re.compile(r"^[a-z]{2,3}-[^\s_]+_")
 _COORDS = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 
@@ -58,6 +62,18 @@ def _count_heavy():
 
 
 def _get(path, params, heavy=False):
+    """Reply from the disk cache, or from the service. Timetables more than a day ahead keep for
+    12 hours; anything sooner may carry live delays, so only two minutes."""
+    if heavy:
+        ahead = datetime.fromisoformat(params["time"].replace("Z", "+00:00")) - datetime.now(timezone.utc)
+        fresh = 43200 if ahead.total_seconds() > 86400 else 120
+    else:
+        fresh = 30 * 86400
+    return polite.remember("transitous" if heavy else "geocode", [path, params], fresh,
+                           lambda: _fetch(path, params, heavy))[0]
+
+
+def _fetch(path, params, heavy):
     if heavy:
         _count_heavy()
     query = {}
@@ -72,8 +88,18 @@ def _get(path, params, heavy=False):
     url = f"{API}/{path}?{urlencode(query)}"
     request = Request(url, headers={"User-Agent": user_agent(), "Accept": "application/json"})
     try:
-        with urlopen(request, timeout=60) as response:
-            return json.load(response)
+        for attempt in range(2):
+            try:
+                with GATE:
+                    return json.loads(polite.read(request, 60))
+            except HTTPError as exc:
+                if exc.code != 429:
+                    raise
+                if attempt:
+                    GATE.refused()
+                    raise
+                wait = exc.headers.get("Retry-After") or ""
+                time.sleep(min(int(wait) if wait.isdigit() else 6, 20))
     except HTTPError as exc:
         body = exc.read(400).decode("utf-8", "replace")
         raise RuntimeError(f"Transitous {path}: HTTP {exc.code} {body}") from exc
@@ -86,7 +112,7 @@ def geocode(text, kind=None, near=None, limit=6):
     if near:
         params["place"] = f"{near[0]},{near[1]}"
     rows = _get("v1/geocode", params) or []
-    return [{"name": r.get("name"), "id": r.get("id"), "type": r.get("type"),
+    return [{"name": r.get("name"), "id": r.get("id"), "type": r.get("type"), "category": r.get("category"),
              "lat": round(r["lat"], 5), "lon": round(r["lon"], 5), "country": r.get("country"),
              "tz": r.get("tz"), "modes": r.get("modes"),
              "area": ", ".join(a.get("name", "") for a in (r.get("areas") or [])[:2]) or None}
@@ -196,12 +222,16 @@ def plan(origin, destination, when=None, arrive_by=False, max_transfers=None, re
         params["via"] = via_params
         if via_stay_minutes:
             params["viaMinimumStay"] = [int(via_stay_minutes)] * len(via_params)
+    wanted = {require_mode} if require_mode else set()
+    if modes and set(modes) <= LONG_DISTANCE:
+        # Coach and night train stops are often out of town: let city transport reach them.
+        wanted, params["transitModes"] = set(modes), [*modes, *FEEDERS]
     data = _get("v6/plan", params, heavy=True)
     itineraries = []
     for it in data.get("itineraries", []):
         legs = [_leg(raw) for raw in it.get("legs", [])]
         rides = [leg for leg in legs if leg["mode"] != "WALK"]
-        if require_mode and not any(leg["mode"] == require_mode for leg in rides):
+        if wanted and not any(leg["mode"] in wanted for leg in rides):
             continue
         entry = {"depart": legs[0]["depart"] if legs else None,
                  "arrive": legs[-1]["arrive"] if legs else None,
@@ -214,14 +244,16 @@ def plan(origin, destination, when=None, arrive_by=False, max_transfers=None, re
                 text, day = _brief(leg, day)
                 lines.append(text)
             entry["legs"] = lines
-            entry["operators"] = {leg["operator"]: leg.get("operator_url")
-                                  for leg in rides if leg.get("operator")}
+        entry["_rides"] = rides
         itineraries.append(entry)
+    operators = {leg["operator"]: leg.get("operator_url")
+                 for entry in itineraries for leg in entry.pop("_rides") if leg.get("operator")}
     keep = ("name", "id", "lat", "lon", "country", "tz", "alternatives")
     origin_label = {k: v for k, v in origin_label.items() if k in keep and v}
     dest_label = {k: v for k, v in dest_label.items() if k in keep and v}
     return {"origin": origin_label, "destination": dest_label, "via": via_labels or None,
-            "itineraries": itineraries, "next_page": data.get("nextPageCursor"),
+            "itineraries": itineraries,
+            "operators": operators, "next_page": data.get("nextPageCursor"),
             "previous_page": data.get("previousPageCursor"), "source": ATTRIBUTION,
             "note": "Schedules only: check fares, reservations and same-day changes with operators."}
 
@@ -231,6 +263,61 @@ def _haversine(a_lat, a_lon, b_lat, b_lon):
     h = (math.sin((p2 - p1) / 2) ** 2
          + math.cos(p1) * math.cos(p2) * math.sin(math.radians(b_lon - a_lon) / 2) ** 2)
     return 12742 * math.asin(math.sqrt(min(1.0, h)))
+
+
+def locate(names):
+    """Coordinates for places that belong to one trip: {name: "lat,lon", other name or None}.
+
+    Many towns share a name (Córdoba, Toledo), so each name takes its best-ranked town that is not
+    far off the others; nearest alone would pick a street of that name in the next city.
+    """
+    options = {}
+    for name, at in names.items():
+        fixed = _COORDS.match(at or "")
+        if fixed:
+            options[name] = [{"name": name, "lat": float(fixed[1]), "lon": float(fixed[2])}]
+        else:
+            rows = geocode(at or name, limit=10)
+            towns = [r for r in rows if r["type"] == "PLACE"]
+            options[name] = ([r for r in towns if r.get("category") not in AREAS] or towns
+                             or [r for r in rows if r["type"] == "STOP"] or rows)
+        if not options[name]:
+            raise ValueError(f"No place found for {name!r}; give it \"at\": \"lat,lon\"")
+
+    def off(name, spot):        # mean km to the other places
+        return sum(min(_haversine(spot["lat"], spot["lon"], o["lat"], o["lon"]) for o in rows)
+                   for other, rows in options.items() if other != name) / max(1, len(options) - 1)
+    chosen = {}
+    for name, rows in options.items():
+        scores = [off(name, spot) for spot in rows]
+        chosen[name] = next(spot for spot, score in zip(rows, scores) if score <= min(scores) + 300)
+    return chosen
+
+
+def times(points, day, max_minutes, tz=None):
+    """Door-to-door minutes between all points, leaving at 8:00. -> ({(i, j): minutes}, timetable day)
+
+    One request per point. Some railways publish only two or three weeks ahead (Renfe in December
+    2026) and are silently missing after that, so for later days the same weekday 10 to 16 days from
+    now stands in.
+    """
+    many = [f"{lat};{lon}" for lat, lon in points]
+    near = date.today() + timedelta(days=10)
+    if day > near + timedelta(days=6):
+        day = near + timedelta(days=(day.weekday() - near.weekday()) % 7)
+
+    def row(i):
+        reply = _get("experimental/one-to-many-intermodal", {
+            "one": many[i], "many": many, "time": to_utc(f"{day}T08:00", tz), "maxTravelTime": int(max_minutes),
+            "maxPreTransitTime": 1800, "maxPostTransitTime": 1800, "maxMatchingDistance": 800}, heavy=True)
+        return {(i, j): round(min(way["duration"] for way in ways) / 60)
+                for j, ways in enumerate(reply.get("transit_durations", [])) if ways and j != i}
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for more in pool.map(row, range(len(points))):
+            found.update(more)
+    return {pair: took for pair, took in found.items() if took <= max_minutes}, day
 
 
 def reachable(origin, when=None, max_minutes=180, arrive_by=False, max_transfers=2,

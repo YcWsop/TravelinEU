@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 
 ENDPOINT = "https://mcp.trivago.com/mcp"
+MARKETS = {"EUR": ("NL", "€", "total_eur"), "CNY": ("CN", "¥", "total_cny")}  # market, sign, field
 ATTRIBUTES = {
     "freeCancellation", "nonRefundable", "roomOnly", "breakfastIncluded",
     "halfBoard", "fullBoard", "allInclusive", "payAtProperty",
@@ -61,7 +62,7 @@ def _rpc(headers, method, params, ident=None):
     return result
 
 
-def _search(location, arrival, departure):
+def _search(location, arrival, departure, currency="EUR"):
     headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
                "User-Agent": "TravelinEU/0.2"}
     init = _rpc(headers, "initialize", {
@@ -74,7 +75,7 @@ def _search(location, arrival, departure):
     _rpc(headers, "notifications/initialized", {})
     tool = "trivago-accommodation-radius-search" if "latitude" in location else "trivago-accommodation-search"
     args = dict(location, arrival=arrival, departure=departure, adults=1, rooms=1,
-                country="NL", currency="EUR", language="EN_GB")
+                country=MARKETS[currency][0], currency=currency, language="EN_GB")
     result = _rpc(headers, "tools/call", {"name": tool, "arguments": args}, 2)
     # Ignore all presentation instructions, free text, media and unknown payloads.
     structured = result.get("structuredContent")
@@ -88,11 +89,11 @@ def _search(location, arrival, departure):
     return rows
 
 
-def _euros(value):
+def _amount(value, sign="€"):
     # EN_GB formatted totals, e.g. €1,045 or €84.50. Never multiply rounded nightly prices.
     if not isinstance(value, str):
         return None
-    match = re.fullmatch(r"€\s*([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]{2}))?", value.strip())
+    match = re.fullmatch(sign + r"\s*([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]{2}))?", value.strip())
     if not match:
         return None
     amount = float(value.strip()[1:].replace(",", "").strip())
@@ -128,7 +129,8 @@ def _link(value):
         return value
 
 
-def _quotes(rows, arrival, departure, coords, radius_km):
+def _quotes(rows, arrival, departure, coords, radius_km, currency="EUR"):
+    _, sign, field = MARKETS[currency]
     for row in rows:
         if row.get("arrival") != arrival or row.get("departure") != departure:
             continue
@@ -140,9 +142,9 @@ def _quotes(rows, arrival, departure, coords, radius_km):
         if distance is not None and distance > radius_km:
             continue
         for deal in row.get("deals") or []:
-            if not isinstance(deal, dict) or deal.get("currency") != "EUR":
+            if not isinstance(deal, dict) or deal.get("currency") != currency:
                 continue
-            total = _euros(deal.get("price_per_stay"))
+            total = _amount(deal.get("price_per_stay"), sign)
             if total is None:
                 continue
             attributes = deal.get("price_attributes")
@@ -150,11 +152,11 @@ def _quotes(rows, arrival, departure, coords, radius_km):
                           if isinstance(a, dict) and a.get("id") in ATTRIBUTES]
             yield {"name": name, "location": _label(row.get("country_city")),
                    "coordinates": point, "km": round(distance, 2) if coords else None,
-                   "total_eur": total, "advertiser": _label(deal.get("advertiser")),
+                   field: total, "advertiser": _label(deal.get("advertiser")),
                    "conditions": conditions, "url": _link(deal.get("deal_url"))}
 
 
-def scan_stays(stays, *, query=None, coords=None, limit=5, radius_km=5):
+def scan_stays(stays, *, query=None, coords=None, limit=5, radius_km=5, currency="EUR"):
     """Scan (arrival, departure) ISO date pairs. Keep uncertain locations separate."""
     if (query is None) == (coords is None):
         raise ValueError("Choose exactly one of query and coords")
@@ -168,6 +170,9 @@ def scan_stays(stays, *, query=None, coords=None, limit=5, radius_km=5):
         location = {"query": query.strip()}
     if not math.isfinite(radius_km) or radius_km <= 0 or limit < 1:
         raise ValueError("Radius and limit must be positive")
+    if currency not in MARKETS:
+        raise ValueError(f"currency must be one of {sorted(MARKETS)}")
+    market, _, field = MARKETS[currency]
     periods = []
     for start, end in stays:
         arrival, departure = date.fromisoformat(start), date.fromisoformat(end)
@@ -182,9 +187,9 @@ def scan_stays(stays, *, query=None, coords=None, limit=5, radius_km=5):
                   "queried_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         searches.append(record)
         try:
-            rows = _search(location, start, end)
-            offers = sorted(_quotes(rows, start, end, coords, radius_km),
-                            key=lambda offer: offer["total_eur"])
+            rows = _search(location, start, end, currency)
+            offers = sorted(_quotes(rows, start, end, coords, radius_km, currency),
+                            key=lambda offer: offer[field])
             record["offers"] = offers[:limit]
             record["matched_locations"] = sorted({o["location"] for o in offers})
             record["status"] = "ok" if coords else "verify_location"
@@ -194,7 +199,7 @@ def scan_stays(stays, *, query=None, coords=None, limit=5, radius_km=5):
             record.update(status="error", error=f"HTTP {exc.code}")
         except (OSError, HTTPException, RuntimeError, ValueError, TypeError) as exc:
             record.update(status="error", error=str(exc)[:240])
-    return {"source": ENDPOINT, "market": "NL", "adults": 1, "rooms": 1,
+    return {"source": ENDPOINT, "market": market, "currency": currency, "adults": 1, "rooms": 1,
             "location": location, "radius_km": radius_km if coords else None, "searches": searches}
 
 

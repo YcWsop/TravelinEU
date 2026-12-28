@@ -33,9 +33,11 @@ arithmetic.
 skill/     SKILL.md + references: comparison method, local-life guide (no code)
            profile.example.md: template for your own profile.md (never committed)
 server/    MCP server (stdio); every lookup and calculation lives here
+           native/tour.cpp: the tour search in C++, compiled by install.ps1 if Visual Studio's C++
+           tools are there (otherwise plan_tour runs the same search in Python, for small tours)
 scripts/   install.ps1: environment, skill links, registration in Claude Code and Codex
 cache/     downloaded data and flight snapshots (git-ignored, shared by both clients)
-tests/     smoke_mcp.py starts the server over stdio and calls each tool live
+tests/     test_offline.py: offline checks; smoke_mcp.py starts the server over stdio and calls each tool live
 ```
 
 | Tool | What it answers | Source |
@@ -45,10 +47,11 @@ tests/     smoke_mcp.py starts the server over stdio and calls each tool live
 | `reachable_hubs` | every long-distance hub and airport reachable from (or reaching) a place within N minutes | Transitous one-to-all + OurAirports |
 | `night_trains` | night trains near both ends, with a same-day timetable check | [Open Night Train Database](https://github.com/Back-on-Track-eu/night-train-data) + Transitous |
 | `nearby_airports` | scheduled airports within a radius | [OurAirports](https://ourairports.com/data/) |
-| `scan_flights` | one-way quotes over an airport × destination × day grid, cost scenarios, break-even fares | [Kiwi.com MCP](https://www.kiwi.com/en/pages/mcp/) (keyless) |
+| `scan_flights` | one-way or return quotes over an airport × destination × day grid, cost scenarios, break-even fares | [Kiwi.com MCP](https://www.kiwi.com/en/pages/mcp/) (keyless) |
 | `scan_stays` | hotel, guesthouse and hostel quotes | [trivago MCP](https://mcp.trivago.com/docs) (keyless) |
 | `local_places` | markets, bookshops, bakeries, restaurants, free toilets and water open at a given time; food next to sights flagged | [OpenStreetMap](https://www.openstreetmap.org) via Overpass + [opening-hours-rs](https://github.com/remi-dupre/opening-hours-rs) |
-| `combine_options` | every feasible chain of priced legs, cheapest first | local |
+| `combine_options` | the cheapest feasible chains of priced legs, and how many there are in all | local |
+| `plan_tour` | the best order for a loop, round trip or open-ended tour through several regions: which places, how many nights, which day trips, and what each saved hour or swapped stop costs | local (C++), Transitous for travel times |
 
 ## Install (Windows)
 
@@ -86,8 +89,9 @@ every client to:
 - stay non-commercial and publish its source code under an open-source licence.
 
 The server sends `TravelinEU/<version> (personal non-commercial)` and keeps a local budget of 300 heavy
-requests a day (`TRAVEL_MCP_TRANSITOUS_DAILY_LIMIT`). **Whether to add a contact is each user's own
-decision.** It is empty by default. With a contact, Transitous can write to you if your client
+requests a day (`TRAVEL_MCP_TRANSITOUS_DAILY_LIMIT`). Transitous and Kiwi each get at most 3 requests
+at once from the whole computer, however many sessions are open. **Whether to add a contact is each
+user's own decision.** It is empty by default. With a contact, Transitous can write to you if your client
 misbehaves instead of simply blocking it; the price is that the address appears in their server logs.
 Without one, everything works the same, but a misbehaving anonymous client can only be blocked. If
 requests suddenly start failing (blocked, 403), adding a contact is the first thing to try.

@@ -6,10 +6,13 @@ import json
 import math
 import os
 import tempfile
+import threading
 from datetime import date as Date, datetime, timedelta, timezone
 from http.client import HTTPException
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request
+
+import polite
 
 
 SOURCE = "https://davidmegginson.github.io/ourairports-data/airports.csv"
@@ -24,24 +27,25 @@ def load_airports(refresh=False):
         try:
             data = json.loads(CACHE.read_text(encoding="utf-8"))
             age = now - datetime.fromisoformat(data["retrieved_at"])
-            if timedelta() <= age < timedelta(days=7) and data["rows"]:
+            if timedelta() <= age < timedelta(days=30) and data["rows"]:
+                if age >= timedelta(days=7):
+                    threading.Thread(target=load_airports, args=(True,), daemon=True).start()
                 return data
         except FAILURES:
             pass
 
     rows = []
-    with urlopen(SOURCE, timeout=40) as response:
-        reader = csv.DictReader(io.TextIOWrapper(response, encoding="utf-8-sig", newline=""))
-        for item in reader:
-            code = item["iata_code"].strip().upper()
-            if not item["type"].endswith("_airport") or item["scheduled_service"] != "yes":
-                continue
-            if len(code) != 3 or not code.isalpha():
-                continue
-            lat, lon = float(item["latitude_deg"]), float(item["longitude_deg"])
-            if -90 <= lat <= 90 and -180 <= lon <= 180:
-                rows.append(dict(iata=code, name=item["name"], lat=lat, lon=lon,
-                                 country=item["iso_country"], municipality=item["municipality"]))
+    text = polite.read(Request(SOURCE), 40).decode("utf-8-sig")
+    for item in csv.DictReader(io.StringIO(text, newline="")):
+        code = item["iata_code"].strip().upper()
+        if not item["type"].endswith("_airport") or item["scheduled_service"] != "yes":
+            continue
+        if len(code) != 3 or not code.isalpha():
+            continue
+        lat, lon = float(item["latitude_deg"]), float(item["longitude_deg"])
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            rows.append(dict(iata=code, name=item["name"], lat=lat, lon=lon,
+                             country=item["iso_country"], municipality=item["municipality"]))
     if not rows:
         raise ValueError("No scheduled airports in OurAirports response")
     data = {"retrieved_at": now.isoformat(timespec="seconds"), "rows": rows}

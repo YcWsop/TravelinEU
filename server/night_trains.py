@@ -11,7 +11,9 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date as Date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request
+
+import polite
 
 
 SOURCE = "https://back-on-track-eu.github.io/night-train-data/data/latest/"
@@ -26,8 +28,7 @@ ALIASES = {"cologne": "koln", "koeln": "koln", "vienna": "wien", "munich": "munc
 
 
 def _download(table):
-    with urlopen(SOURCE + table + ".json", timeout=30) as response:
-        rows = json.load(response)
+    rows = json.loads(polite.read(Request(SOURCE + table + ".json"), 30))
     if not isinstance(rows, dict) or (not rows and table != "calendar_dates"):
         raise ValueError(f"Unexpected ONTD table: {table}")
     return rows

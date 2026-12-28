@@ -6,19 +6,27 @@ hours can be stale. Data © OpenStreetMap contributors, ODbL.
 """
 import json
 import math
+import queue
+import threading
 import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 import opening_hours
 
+import polite
 from transitous import user_agent
 
-ENDPOINTS = ("https://overpass-api.de/api/interpreter",
-             "https://overpass.private.coffee/api/interpreter",
-             "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
+# The first two welcome any project. FOSSGIS asks apps that only read OSM data to stay off its
+# server (wiki.openstreetmap.org/wiki/Overpass_API), so it only gets what the others refuse.
+ENDPOINTS = ("https://overpass.private.coffee/api/interpreter",
+             "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+             "https://overpass-api.de/api/interpreter")
+HEDGE, PAUSE, DEADLINE = 6, 4, 180     # seconds
+FRESH, STALE = 7 * 86400, 60 * 86400     # shops change slowly; opening hours are evaluated live
+_best = None
 ATTRIBUTION = "© OpenStreetMap contributors (ODbL), via Overpass API"
 # Each category is a list of tag patterns: value str = exact, tuple = any of, None = key present.
 CATEGORIES = {
@@ -76,23 +84,56 @@ KEEP = ("cuisine", "fee", "charge", "second_hand", "website", "contact:website",
         "drinking_water", "level", "check_date", "check_date:opening_hours")
 
 
+def _ask(url, data):
+    request = Request(url, data=data, headers={"User-Agent": user_agent()})
+    reply = json.loads(polite.read(request, 75))
+    # A query that ran out of time or memory still answers 200, with a remark and no places.
+    if "error" in reply.get("remark", ""):
+        raise RuntimeError(reply["remark"][:80])
+    return reply
+
+
 def _query(text):
-    """Public Overpass servers queue and shed load; back off, then try the next mirror."""
+    """Ask the mirror that answered last; if it is silent for HEDGE s or fails, ask the next too.
+
+    Busy public servers queue for minutes, so waiting for one at a time was the slow part. Every
+    mirror still gets two chances; the second round starts when the whole first one has failed.
+    """
+    global _best
     data = urlencode({"data": text}).encode()
-    errors = []
-    for attempt, url in enumerate(ENDPOINTS * 2):
-        if attempt >= len(ENDPOINTS):
-            time.sleep(4 * (attempt - len(ENDPOINTS) + 1))
-        request = Request(url, data=data, headers={"User-Agent": user_agent()})
+    order = sorted(ENDPOINTS, key=lambda url: url != _best)
+    answers, errors = queue.Queue(), []
+
+    def run(url):
         try:
-            with urlopen(request, timeout=75) as response:
-                body = response.read()
-            return json.loads(body)
+            answers.put((url, _ask(url, data), None))
         except HTTPError as exc:
-            errors.append(f"{url.split('/')[2]} HTTP {exc.code}")
-        except (OSError, ValueError) as exc:
-            errors.append(f"{url.split('/')[2]} {type(exc).__name__}")
-    raise RuntimeError("Overpass busy or unreachable: " + "; ".join(errors))
+            answers.put((url, None, f"HTTP {exc.code}"))
+        except (OSError, ValueError, RuntimeError) as exc:
+            answers.put((url, None, str(exc) or type(exc).__name__))
+
+    started, waiting, now = 0, 0, time.monotonic()
+    end, launch = now + DEADLINE, now
+    while time.monotonic() < end and (waiting or started < 2 * len(order)):
+        ready = started != len(order) or not waiting
+        if started < 2 * len(order) and ready and time.monotonic() >= launch:
+            threading.Thread(target=run, args=(order[started % len(order)],), daemon=True).start()
+            started, waiting, launch = started + 1, waiting + 1, time.monotonic() + HEDGE
+            ready = started != len(order)
+        until = min(end, launch) if started < 2 * len(order) and ready else end
+        try:
+            url, reply, error = answers.get(timeout=max(0.01, until - time.monotonic()))
+        except queue.Empty:
+            continue
+        waiting -= 1
+        if reply is not None:
+            if url != ENDPOINTS[-1]:
+                _best = url
+            return reply
+        errors.append(f"{url.split('/')[2]} {error}")
+        # Failed fast: move on at once in the first round, give them a breather in the second.
+        launch = time.monotonic() + (0 if started < len(order) else PAUSE)
+    raise RuntimeError("Overpass busy or unreachable: " + "; ".join(errors or ["no answer in time"]))
 
 
 def _metres(lat1, lon1, lat2, lon2):
@@ -128,7 +169,8 @@ def _hours(text, lat, lon, at):
     return result
 
 
-def places(lat, lon, categories, radius_m=1000, at=None, open_only=False, limit=8, min_m=0):
+def places(lat, lon, categories, radius_m=1000, at=None, open_only=False, limit=8, min_m=0,
+           refresh=False):
     unknown = set(categories) - set(CATEGORIES)
     if unknown or not categories:
         raise ValueError(f"Unknown categories {sorted(unknown)}; choose from {sorted(CATEGORIES)}")
@@ -141,7 +183,9 @@ def places(lat, lon, categories, radius_m=1000, at=None, open_only=False, limit=
     landmark_r = radius_m + 300
     lines.append(f'nwr["tourism"~"^(attraction|museum)$"]["wikidata"](around:{landmark_r},{lat},{lon});')
     text = f"[out:json][timeout:40];({''.join(lines)});out center tags qt;"
-    elements = _query(text).get("elements", [])
+    reply, age = polite.remember("places", text, 0 if refresh else FRESH, lambda: _query(text),
+                                 stale=STALE, keep=lambda found: found.get("elements"))
+    elements = reply.get("elements", [])
     # Naive 'at' means local time at the place; default is now (aware, so any tz works).
     moment = datetime.fromisoformat(at) if at else datetime.now(timezone.utc)
 
@@ -186,6 +230,6 @@ def places(lat, lon, categories, radius_m=1000, at=None, open_only=False, limit=
         grouped[category] = rows[:max(1, min(limit, 40))]
     return {"centre": [lat, lon], "radius_m": radius_m,
             "evaluated_at": at or "now",
-            "places": grouped, "source": ATTRIBUTION,
+            "places": grouped, "source": ATTRIBUTION, "map_data_age_hours": round(age / 3600, 1),
             "note": ("open=null means no or unparsable hours. OSM has no ratings; near_landmark "
                      "flags food within 100 m of a sight that has a Wikidata entry (tourist-price risk; strong only for famous sights).")}

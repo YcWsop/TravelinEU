@@ -18,9 +18,11 @@
 skill/     SKILL.md 和参考文档：比较方法、当地生活指南（没有代码）
            profile.example.md：个人档案模板，填好的 profile.md 不进 git
 server/    MCP 服务器（stdio），所有查询和计算都在这里
+           native/tour.cpp：C++ 写的巡游求解器，装了 Visual Studio 的 C++ 工具时由 install.ps1 编译；
+           没装就用同一算法的 Python 版，只适合小行程
 scripts/   install.ps1：建环境、链接 skill、在 Claude Code 和 Codex 中注册
-cache/     下载的数据和机票快照（不进 git，两个客户端共用）
-tests/     smoke_mcp.py：用 stdio 启动服务器，逐个实调工具
+cache/     下载的数据、查过的结果和机票快照（不进 git，两个客户端共用）
+tests/     test_offline.py：离线测试；smoke_mcp.py：用 stdio 启动服务器，逐个实调工具
 ```
 
 | 工具 | 回答什么 | 数据源 |
@@ -30,10 +32,11 @@ tests/     smoke_mcp.py：用 stdio 启动服务器，逐个实调工具
 | `reachable_hubs` | N 分钟内从某地能到（或能到达某地）的所有长途枢纽和机场 | Transitous one-to-all + OurAirports |
 | `night_trains` | 两端附近的夜车，并核对当天时刻 | [开放夜车数据库](https://github.com/Back-on-Track-eu/night-train-data) + Transitous |
 | `nearby_airports` | 半径内有定期航班的机场 | [OurAirports](https://ourairports.com/data/) |
-| `scan_flights` | 机场 × 目的地 × 日期网格的单程报价、费用情景、持平价 | [Kiwi.com MCP](https://www.kiwi.com/en/pages/mcp/)（免密钥） |
+| `scan_flights` | 机场 × 目的地 × 日期网格的单程或往返报价、费用情景、持平价，附 Google Flights 核价链接 | [Kiwi.com MCP](https://www.kiwi.com/en/pages/mcp/)（免密钥） |
 | `scan_stays` | 酒店、民宿和青旅报价 | [trivago MCP](https://mcp.trivago.com/docs)（免密钥） |
 | `local_places` | 某个时间还开着的市场、书店、面包店、餐馆、免费厕所和饮水点，并标出景点旁的餐饮 | [OpenStreetMap](https://www.openstreetmap.org)（Overpass）+ [opening-hours-rs](https://github.com/remi-dupre/opening-hours-rs) |
-| `combine_options` | 已有报价的多段行程的所有可行组合，按总价排序 | 本地计算 |
+| `combine_options` | 已有报价的多段行程里最便宜的可行组合，以及可行组合的总数 | 本地计算 |
+| `plan_tour` | 走多个区域的环线、来回或开放终点行程怎么排最好：去哪几座城、各住几晚、哪些当天来回，每省一小时或换掉一站要多花多少 | 本地计算（C++），城际时间来自 Transitous |
 
 ## 安装（Windows）
 
@@ -61,7 +64,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 - 注明数据来源 https://transitous.org/sources/ 和 OpenStreetMap；
 - 不做商业用途，客户端源码以开源许可证公开。
 
-服务器会发送 `TravelinEU/<版本> (personal non-commercial)`，并在本地把重请求限制在每天 300 次以内（`TRAVEL_MCP_TRANSITOUS_DAILY_LIMIT`）。**要不要填联系方式，由每个使用者自己决定**，默认留空：
+服务器会发送 `TravelinEU/<版本> (personal non-commercial)`，并在本地把重请求限制在每天 300 次以内（`TRAVEL_MCP_TRANSITOUS_DAILY_LIMIT`）。Transitous 和 Kiwi 在整台电脑上同时最多各 3 个请求，几个会话一起开也不会超。**要不要填联系方式，由每个使用者自己决定**，默认留空：
 
 - 填了：客户端出问题时，Transitous 可以写信提醒，而不是直接封掉。代价是这个地址会出现在他们的服务器日志里。
 - 不填：照常能用，但出问题的匿名客户端只能被封。如果请求突然开始失败（被封、403），先加上联系方式试试。
