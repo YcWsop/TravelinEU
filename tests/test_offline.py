@@ -373,11 +373,22 @@ def test_tour_search_is_exact():
 
 
 def test_plan_tour_in_words():
+    """With the compiled search if there is one, and always with the Python one."""
+    built = tour._library
+    try:
+        plan_a_tour()
+        tour._library = lambda: None
+        plan_a_tour()
+    finally:
+        tour._library = built
+
+
+def plan_a_tour():
     ride = dict(both_ways=True)
     ask = dict(
         start="home", first_day="2027-02-01", last_day="2027-02-14", days=[8, 11],
         places={"Barcelona": {"bed": 50}, "València": {"bed": 40}, "Granada": {"bed": 35},
-                "Sevilla": {"bed": 45, "beds": {"2027-02-08": 120}}, "Málaga": {"bed": 40}},
+                "Sevilla": {"bed": 45, "beds": {"2027-02-08": 120}}, "Málaga": {"bed": 41}},
         visit={"Catalunya": ["Barcelona"], "Levante": ["València"], "Córdoba": ["Córdoba"],
                "Andalucía": ["Granada", "Sevilla", "Málaga"]},
         moves=[{"from": "home", "to": "Barcelona", "hours": 5, "cost": 45, "on": ["2027-02-02"]},
@@ -394,7 +405,7 @@ def test_plan_tour_in_words():
     reply = tour.plan(**ask)
     best = reply["plans"][0]
     assert best["route"] == "home → Barcelona (1) → València (3) → Granada (3 +Córdoba) → Málaga (1) → home"
-    assert (best["total"], best["of_it_estimated"], best["beds"]) == (498, 45, 315) and best["days"] == 9
+    assert (best["total"], best["of_it_estimated"], best["beds"]) == (499, 45, 316) and best["days"] == 9
     assert best["steps"][0].startswith("Tue 02-02 home → Barcelona, back Wed 02-10 from Málaga · return ticket €70")
     assert "València → Granada · ~€45" in best["steps"][4], "estimates are marked"
     assert "València → Granada" in reply["still_to_price"]
